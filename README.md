@@ -1,11 +1,11 @@
 # 🚇 Metro News Monitoring Telegram Bot
 
-Ushbu loyiha internet tarmoqlaridagi (40 ta yirik Telegram kanal va 40 ta yangilik veb-sayti, jami **80 ta manba**) barcha ma'lumotlar oqimini 24/7 rejimida asinxron kuzatib boradi. 
+Ushbu loyiha internet tarmoqlaridagi (**64 ta Telegram kanal** va **15 ta yangilik veb-sayti**, jami **79 ta manba**) ma'lumotlar oqimini 24/7 rejimida asinxron kuzatib boradi. 
 **Toshkent metropoliteni**ga oid har qanday xabar, nosozlik, kechikish, vagonlar yoki yangiliklar internetda paydo bo'lishi bilanoq:
 1. **Tezkor ushlaydi** (Asinxron parallel worker pool orqali);
-2. **Kross-manbali matn o'xshashligi (Cross-source Semantic Deduplication)** orqali tekshiradi — agar bir xil voqeani bir vaqtda bir nechta OAV yozsa, adminga faqat **1 marta** (birinchi e'lon qilgan manbadan) boradi, takrorlar bloklanadi;
-3. **Faqat 2 ta mas'ul admin**ning shaxsiy Telegramiga havola va to'liq tafsilotlar bilan alert yuboradi;
-4. **No-DB**: Hech qanday og'ir ma'lumotlar bazasi talab qilinmaydi. Xotirada LRU Cache va `data/seen_posts.json` faylidan foydalanadi. Begona foydalanuvchilar botga kira olmaydi.
+2. **Qat'iy mahalliy filtr + AI Verifikatsiya (Gemini + OpenRouter)** orqali metrodan tashqari shovqinlarni (reklama, podstansiya, avtomobil halqa yo'li, chet el metrosi) rad etadi va matnni toza O'zbek lotin alifbosida tahrirlab beradi;
+3. **Kross-manbali matn o'xshashligi (Cross-source Semantic Deduplication)** orqali bir xil voqeani takroran yuborishni bloklaydi (harakat tiklanishi xabarlari bundan mustasno);
+4. **No-DB**: Hech qanday og'ir ma'lumotlar bazasi talab qilinmaydi (`data/seen_posts.json` va `data/seen_fingerprints.json`). Admin boshqaruvi himoyalangan, yo'lovchi bo'limlari hamma uchun ochiq.
 
 ---
 
@@ -62,13 +62,12 @@ Loyiha papkasidagi `.env` faylini oching va quyidagi parametrlarni kiriting:
 
 ```env
 # Telegram @BotFather dan olingan bot tokeni
-BOT_TOKEN=1234567890:ABCdefGHIjklMNOpqrsTUVwxyz
+BOT_TOKEN=YOUR_TELEGRAM_BOT_TOKEN_HERE
 
-# 2 ta mas'ul adminning Telegram User ID lari (vergul bilan ajrating)
-# O'z IDingizni Telegramdagi @userinfobot orqali bilib olishingiz mumkin
+# Admin Telegram User ID lari (vergul bilan ajrating)
 ADMIN_IDS=123456789,987654321
 
-# Barcha 80 ta manbani tekshirish oralig'i (soniyalarda, default: 60)
+# Manbalarni tekshirish oralig'i (soniyalarda, default: 60)
 CHECK_INTERVAL_SECONDS=60
 
 # Bir vaqtning o'zida nechta manba parallel so'ralishi
@@ -80,9 +79,13 @@ SIMILARITY_THRESHOLD=0.65
 # AI Tahlilchi sozlamalari (Gemini + OpenRouter Fallback)
 AI_ENABLED=True
 GEMINI_API_KEY=YOUR_GEMINI_API_KEY
-GEMINI_MODEL=gemini-1.5-flash
+GEMINI_MODEL=gemini-2.0-flash
 OPENROUTER_API_KEY=YOUR_OPENROUTER_API_KEY
-OPENROUTER_MODEL=google/gemini-2.0-flash-exp:free
+OPENROUTER_MODEL=google/gemini-2.0-flash-001
+AI_MIN_CONFIDENCE=0.70
+
+# HTTP /logs va /status himoyasi uchun ixtiyoriy token
+HEALTH_AUTH_TOKEN=
 ```
 
 ---
@@ -129,12 +132,7 @@ Adminlar Telegram orqali zamonaviy **Inline Dashboard** va qulay Reply klaviatur
 
 ## 🧪 Testlarni Ishga Tushirish
 
-1. **AI Tahlilchi va Fallback testi:**
+Filtr, AI tahlilchi, formatlash, xavfsizlik va kross-dublikat testlarini ishga tushirish:
 ```powershell
-.\.venv\Scripts\python tests/test_ai_analyzer.py
-```
-
-2. **Filtr, kirill/lotin tahlili va kross-dublikat algoritmlarini tekshirish:**
-```powershell
-.\.venv\Scripts\python -m unittest tests/test_monitor.py
+.\.venv\Scripts\python -m unittest tests/test_monitor.py -v
 ```

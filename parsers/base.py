@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Optional, List
+from typing import Optional, List, Any
 
 @dataclass
 class NewsItem:
@@ -13,6 +13,7 @@ class NewsItem:
     published_at: Optional[str] = None
     tags: Optional[List[str]] = None
     image_url: Optional[str] = None
+    ai_result: Optional[Any] = None
 
     @property
     def full_text(self) -> str:

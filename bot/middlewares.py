@@ -1,15 +1,23 @@
-from typing import Callable, Dict, Any, Awaitable
+from typing import Callable, Dict, Any, Awaitable, Optional
 from aiogram import BaseMiddleware
 from aiogram.types import Message, CallbackQuery, TelegramObject
-from config import settings, logger
+from config import settings
+
+
+def is_admin_user(user_id: Optional[int]) -> bool:
+    """Foydalanuvchi tizim administratori ekanligini tekshirish."""
+    if not user_id:
+        return False
+    return int(user_id) in set(settings.admin_id_list)
+
 
 class AdminOnlyMiddleware(BaseMiddleware):
     """
-    Ochiq kirish tizimi (Barcha foydalanuvchilar uchun ochiq):
-    - Shaxsiy chatda (private): Istalgan foydalanuvchi botdan to'liq foydalana oladi.
-      Hech kimga 'Kirish cheklangan' degan xatolik chiqmaydi.
-    - Guruhda (group/supergroup): Bot faqat unga yo'naltirilgan buyruqlar (/start, /check, /today, /id va h.k.)
-      yoki tugmalar bosilganda javob beradi, oddiy suhbatlarga xalaqit bermaydi.
+    Xavfsizlik va guruh filtratsiyasi:
+    - Shaxsiy chatda (private): Ommaviy yo'lovchi funksiyalari hamma uchun ochiq,
+      admin boshqaruvi esa handlerlarda is_admin_user() bilan himoyalanadi.
+    - Guruhda (group/supergroup): Faqat slash buyruqlariga javob beradi,
+      oddiy suhbatlarga aralashmaydi.
     """
     async def __call__(
         self,
@@ -17,23 +25,18 @@ class AdminOnlyMiddleware(BaseMiddleware):
         event: TelegramObject,
         data: Dict[str, Any]
     ) -> Any:
+        user = getattr(event, "from_user", None)
+        data["is_admin"] = is_admin_user(user.id if user else None)
+
         if isinstance(event, CallbackQuery):
-            # Barcha callback tugmalar hamma uchun ochiq
             return await handler(event, data)
 
         if isinstance(event, Message):
             chat = event.chat
-
-            # Guruh yoki superguruhda faqat buyruqlarga yoki botga qaratilgan xabarlarga javob beradi
             if chat and chat.type in ("group", "supergroup"):
                 if event.text and event.text.startswith("/"):
                     return await handler(event, data)
-                # Guruhdagi boshqa oddiy foydalanuvchilar o'zaro suhbatiga bot aralashmaydi
                 return None
-
-            # Shaxsiy chat (Private): Hamma uchun to'liq ochiq!
             return await handler(event, data)
 
         return await handler(event, data)
-
-

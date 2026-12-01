@@ -8,7 +8,7 @@ from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, BufferedIn
 from aiogram.exceptions import TelegramBadRequest
 from config import settings, format_uz_time
 from parsers.base import NewsItem
-from core.formatter import format_metro_alert, FormattedAlert
+from core.formatter import format_metro_alert, FormattedAlert, parse_published_datetime
 
 logger = logging.getLogger("MetroMonitor.Notifier")
 
@@ -57,15 +57,11 @@ async def download_photo_file(image_url: str) -> Optional[BufferedInputFile]:
 
 
 def format_alert_message(item: NewsItem) -> str:
-    """Xabarni standart HTML ko'rinishida formatlash (AI o'chirilgandagi fallback, chiziqsiz)."""
+    """Xabarni standart HTML ko'rinishida formatlash (fallback, chiziqsiz)."""
     now_str = format_uz_time(fmt="%H:%M | %d.%m.%Y")
-    if item.published_at:
-        try:
-            pub_str = item.published_at.replace("Z", "+00:00")
-            pub_dt = datetime.datetime.fromisoformat(pub_str)
-            now_str = format_uz_time(pub_dt, fmt="%H:%M | %d.%m.%Y")
-        except Exception:
-            pass
+    pub_dt = parse_published_datetime(item.published_at)
+    if pub_dt is not None:
+        now_str = format_uz_time(pub_dt, fmt="%H:%M | %d.%m.%Y")
 
     title_safe = html.escape(item.title.strip(), quote=False)
     content_safe = html.escape(item.content.strip(), quote=False)
@@ -74,10 +70,10 @@ def format_alert_message(item: NewsItem) -> str:
     if len(content_safe) > 700:
         content_safe = content_safe[:700] + "..."
 
-    tags_str = " ".join(item.tags) if item.tags else "#metro #toshkent"
+    tags_str = " ".join(item.tags) if item.tags else "#metro"
 
     msg = (
-        "🚇 <b>METRO MONITORING XABARI</b>\n\n"
+        "🚇 <b>METRO YANGILIK / MONITORING XABARI</b>\n\n"
         f"📌 <b>Manba:</b> {source_safe}\n"
         f"🕒 <b>Vaqt:</b> {now_str}\n"
         f"🔍 <b>Belgilar:</b> <code>{html.escape(tags_str)}</code>\n\n"
@@ -87,7 +83,7 @@ def format_alert_message(item: NewsItem) -> str:
     if content_safe and content_safe != title_safe:
         msg += f"📝 <b>Tafsilot:</b>\n{content_safe}\n\n"
 
-    msg += "<i>⚡ Xabar avtomatik aniqlanib, kross-dublikat tekshiruvidan o'tkazildi.</i>"
+    msg += "────────────────────────\n<i>⚡ Xabar avtomatik ravishda aniqlanib, kross-dublikat tekshiruvidan o'tkazildi.</i>"
     return msg
 
 
@@ -98,24 +94,26 @@ async def send_metro_alert(
     pre_analyzed_result = None
 ) -> int:
     """
-    Aniqlangan metro xabarini asl sarlavhasi va asl matni bilan (0ms kechikish bilan),
-    fotosurat va '🔗 Asl manbani ochish' tugmasi bilan yuboradi.
-    100% mustaqil mahalliy formatlash mexanizmidan foydalaniladi.
+    Aniqlangan metro xabarini toza matn ko'rinishida (rasmsiz),
+    '🔗 Asl manbani ochish', '🔄 Qayta tekshirish' va '📊 Tizim holati' tugmalari bilan yuboradi.
     """
-    # 1. Mahalliy tezyurar formatlash (0ms kechikish, 100% original matn)
-    alert: FormattedAlert = format_metro_alert(item)
+    # 1. AI natijasi yoki mahalliy tezyurar formatlash
+    ai_res = pre_analyzed_result or getattr(item, "ai_result", None)
+    alert: FormattedAlert = format_metro_alert(item, ai_result=ai_res)
     text = alert.html_text
-    caption_text = alert.caption_text
 
-    # Antidublikat xotirasida asl ma'lumotlarni saqlash
+    best_title = (getattr(ai_res, "title", "") or item.title).strip()
+    best_summary = (getattr(ai_res, "summary", "") or item.content).strip()[:450]
+
+    # Antidublikat xotirasida tozalangan ma'lumotlarni saqlash
     try:
         from core.deduplicator import deduplicator
         deduplicator.update_event_ai(
             url=item.url,
-            ai_title=item.title.strip(),
-            ai_summary=item.content.strip()[:350],
+            ai_title=best_title,
+            ai_summary=best_summary,
             ai_badge=alert.badge,
-            image_url=item.image_url or "",
+            image_url="",
             station=alert.station,
             line=alert.line,
             topic=alert.topic,
@@ -123,12 +121,12 @@ async def send_metro_alert(
             status="",
             advice="",
             full_html=text,
-            caption_html=caption_text
+            caption_html=""
         )
     except Exception as exc:
         logger.debug(f"Antidublikat xotirasini yangilashda xatolik: {exc}")
 
-    # 3. Yagona inline tugma (Asl manba)
+    # 2. Inline tugmalar (Asl manba + Qayta tekshirish + Tizim holati)
     item_url = item.url.strip() if item.url else "https://tashmetro.uz"
     if not item_url.startswith("http"):
         item_url = f"https://{item_url}"
@@ -138,7 +136,20 @@ async def send_metro_alert(
             [
                 InlineKeyboardButton(
                     text="🔗 Asl manbani ochish",
-                    url=item_url
+                    url=item_url,
+                    style="primary"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔄 Qayta tekshirish",
+                    callback_data="btn_check_now",
+                    style="success"
+                ),
+                InlineKeyboardButton(
+                    text="📊 Tizim holati",
+                    callback_data="btn_status",
+                    style="primary"
                 )
             ]
         ]
@@ -147,44 +158,14 @@ async def send_metro_alert(
     targets = chat_ids if chat_ids is not None else settings.target_chat_ids
     successful_deliveries = 0
 
-    # 4. Fotosurat faylini oldindan yuklab olish (xatolik bo'lmasligi uchun)
-    photo_file = None
-    if item.image_url:
-        photo_file = await download_photo_file(item.image_url)
-
-    uploaded_photo_id: Optional[str] = None
-
     for chat_id in targets:
-        # Fotosurat bilan yuborish (Photo Card)
-        if photo_file or uploaded_photo_id:
-            try:
-                caption_payload = caption_text
-                # 1-marta baytlar yuklanadi, keyingi adminlarga Telegram file_id ishlatiladi (tarmoq trafigi va CPU 3x tejaladi)
-                photo_payload = uploaded_photo_id if uploaded_photo_id else photo_file
-                sent_msg = await bot.send_photo(
-                    chat_id=chat_id,
-                    photo=photo_payload,
-                    caption=caption_text,
-                    parse_mode="HTML",
-                    reply_markup=keyboard
-                )
-                if not uploaded_photo_id and sent_msg and sent_msg.photo:
-                    uploaded_photo_id = sent_msg.photo[-1].file_id
-
-                successful_deliveries += 1
-                logger.info(f"Metro xabarnomasi (RASM BILAN) muvaffaqiyatli yetkazildi: Chat ID {chat_id}")
-                continue
-            except Exception as pe:
-                logger.warning(f"Rasm bilan jo'natishda xatolik ({pe}), matn sifatida qayta jo'natilmoqda...")
-
-        # Rasm bo'lmaganda matn ko'rinishida yuborish
         try:
             await bot.send_message(
                 chat_id=chat_id,
                 text=text,
                 parse_mode="HTML",
                 reply_markup=keyboard,
-                disable_web_page_preview=False
+                disable_web_page_preview=True
             )
             successful_deliveries += 1
             logger.info(f"Metro xabarnomasi muvaffaqiyatli yetkazildi: Chat ID {chat_id}")
@@ -197,7 +178,7 @@ async def send_metro_alert(
                     text=fallback_text,
                     parse_mode="HTML",
                     reply_markup=keyboard,
-                    disable_web_page_preview=False
+                    disable_web_page_preview=True
                 )
                 successful_deliveries += 1
             except Exception as e2:

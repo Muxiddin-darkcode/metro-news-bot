@@ -6,6 +6,7 @@ Faqatgina alohida yangilik postlarida '🔗 Asl manbani ochish' inline tugmasi q
 Matnlarda separator chiziqlar o'rniga toza paragraflar (bo'sh qatorlar) qo'llangan.
 """
 
+import re
 import html
 import time
 import asyncio
@@ -21,6 +22,7 @@ from aiogram.exceptions import TelegramBadRequest
 from config import settings, format_uz_time, logger, get_recent_logs
 from core.storage import storage
 from core.deduplicator import deduplicator
+from core.ai_analyzer import ai_analyzer
 from core.filter import (
     is_metro_related,
     explain_filter,
@@ -30,9 +32,10 @@ from core.filter import (
 )
 from parsers.base import NewsItem
 from parsers.manager import source_manager
-from bot.notifier import send_metro_alert, download_photo_file
+from bot.middlewares import is_admin_user
+from bot.notifier import send_metro_alert
 from bot.states import AdminStates, SearchStates
-from core.formatter import safe_truncate_words, clean_raw_news_text
+from core.formatter import safe_truncate_words, clean_raw_news_text, _strip_duplicate_title_prefix
 from bot.keyboards import (
     get_main_keyboard,
     get_collapsed_keyboard,
@@ -50,6 +53,30 @@ from bot.keyboards import (
 
 router = Router()
 
+
+def _user_is_admin(message: Message) -> bool:
+    return is_admin_user(message.from_user.id if message.from_user else None)
+
+
+def _main_kb(message: Message):
+    return get_main_keyboard(is_admin=_user_is_admin(message))
+
+
+async def _require_admin(message: Message, state: Optional[FSMContext] = None) -> bool:
+    if _user_is_admin(message):
+        return True
+    if state is not None:
+        await state.clear()
+    await message.answer(
+        "⛔ <b>Ushbu bo'lim faqat tizim administratorlari uchun!</b>\n\n"
+        "Yo'lovchilar uchun «Bugungi xabarlar», «So'nggi xabarlar», «Qidirish», "
+        "«Metro xaritasi» va «Ish vaqti va tariflar» bo'limlari ochiq.",
+        parse_mode="HTML",
+        reply_markup=_main_kb(message),
+    )
+    return False
+
+
 # =========================================================================
 # MATN VA XABAR GENERATORLARI (SEPARATOR CHIZIQLARSIZ, TOZA INTERFEYS)
 # =========================================================================
@@ -64,11 +91,17 @@ def build_dashboard_text() -> str:
     tg_count = len(source_manager.telegram_channels)
     web_count = len(source_manager.web_sources)
     total_sources = tg_count + web_count
+    ai_info = ai_analyzer.get_status_info()
+    engine_label = (
+        f"🤖 AI Faol ({html.escape(ai_info['engine'], quote=False)})"
+        if ai_info["ai_enabled"]
+        else "⚡ Mahalliy Tezyurar Filtr (API kalitsiz)"
+    )
 
     return (
         "🚇 <b>TOSHKENT METROPOLITENI MONITORING BOTI</b>\n\n"
         f"• <b>Monitoring holati:</b> {status_icon}\n"
-        "• <b>Tahlil dvigateli:</b> 🟢 100% Mahalliy Tezyurar (0ms)\n"
+        f"• <b>Tahlil dvigateli:</b> {engine_label}\n"
         f"• <b>Kuzatilayotgan manbalar:</b> <b>{total_sources} ta</b> (📱 {tg_count} kanal, 💻 {web_count} sayt)\n"
         f"• <b>Avtomatik tekshiruv:</b> har {settings.CHECK_INTERVAL_SECONDS} soniyada\n"
         f"• <b>Oxirgi skaner:</b> {last_time} ({source_manager.last_check_duration:.1f}s)\n"
@@ -122,32 +155,37 @@ def build_recent_news_text() -> str:
     lines = ["📰 <b>SO'NGGI ANIQLANGAN METRO XABARLARI:</b>\n"]
     for i, ev in enumerate(events, 1):
         t_str = format_uz_time(ev.get("timestamp", 0), "%H:%M | %d.%m")
-        title = html.escape(ev.get("title") or ev.get("ai_title", "Sarlavhasiz"), quote=False)
+        title = html.escape(ev.get("ai_title") or ev.get("title", "Sarlavhasiz"), quote=False)
         source = html.escape(ev.get("source", "Noma'lum"), quote=False)
         line = ev.get("line") or ""
         station = ev.get("station") or ""
-        badge = ev.get("ai_badge") or line or "🚇 METRO"
-        st_info = f" | {station}" if station else ""
+        badge = html.escape(ev.get("ai_badge") or line or "🚇 METRO", quote=False)
+        st_info = f" | {html.escape(station, quote=False)}" if station else ""
         url = ev.get("url", "")
-        url_link = f' <a href="{url}">[Asl manba]</a>' if url else ""
+        url_link = f' <a href="{html.escape(url, quote=True)}">[Asl manba]</a>' if url else ""
         lines.append(f"<b>{i}. {badge}{st_info}</b> [{t_str}] <b>{source}</b>:\n{title}{url_link}\n")
 
     return "\n".join(lines)
 
 
 def build_engine_status_text() -> str:
-    """Monitoring tahlil tizimi haqida ma'lumot."""
+    """Monitoring tahlil tizimi va AI holati haqida ma'lumot."""
     total_sources = len(source_manager.telegram_channels) + len(source_manager.web_sources)
+    ai_info = ai_analyzer.get_status_info()
+    ai_state = "🟢 Yoqilgan" if ai_info["ai_enabled"] else "🟡 Kutish rejimida (API kalit kiritilmagan)"
+    gemini_state = f"✅ Sozlangan ({html.escape(ai_info['gemini_model'], quote=False)})" if ai_info["gemini_configured"] else "❌ Yo'q"
+    openrouter_state = f"✅ Sozlangan ({html.escape(ai_info['openrouter_model'], quote=False)})" if ai_info["openrouter_configured"] else "❌ Yo'q"
     return (
-        "⚡ <b>TOSHKENT METROSI TAHLIL DVIGATELI:</b>\n\n"
-        "• <b>Tizim turi:</b> 100% Mahalliy Deterministik Filtr\n"
-        "• <b>Kechikish:</b> <code>0.001 soniya (bir zumda)</code>\n"
+        "🤖 <b>TOSHKENT METROSI AI VA TAHLIL DVIGATELI:</b>\n\n"
+        f"• <b>AI Verifikator va Tahrirchi:</b> {ai_state}\n"
+        f"• <b>Faol dvigatel:</b> <code>{html.escape(ai_info['engine'], quote=False)}</code>\n"
+        f"• <b>Google Gemini:</b> {gemini_state}\n"
+        f"• <b>OpenRouter Fallback:</b> {openrouter_state}\n"
         f"• <b>Kuzatilayotgan manbalar:</b> {total_sources} ta\n"
         "• <b>Liniyalar qamrovi:</b> 🔴 Chilonzor, 🔵 O'zbekiston, 🟢 Yunusobod, 🟣 Yerusti halqa\n"
-        "• <b>Bekatlar bazasi:</b> Barcha 50 ta bekat va tutashuvlar\n"
-        "• <b>Antidublikat:</b> Kross-manbali semantik tekshiruv (24 soatlik xotira)\n"
-        "• <b>Tiklanish nazorati:</b> Harakat qayta tiklanganda avtomatik xabarnoma\n\n"
-        "<i>Tizim tashqi API kalitlarisiz, butunlay mustaqil va barqaror ishlaydi.</i>"
+        "• <b>Antidublikat:</b> Kross-manbali semantik tekshiruv (24 soatlik xotira)\n\n"
+        "💡 <i>AI yoqilganda soxta postlarni rad etadi va xabarlarni toza O'zbek lotin tilida tahrirlab beradi.\n"
+        "Sinash uchun: <code>/ai Matn...</code></i>"
     )
 
 
@@ -173,14 +211,15 @@ def build_settings_text() -> str:
 def build_keywords_text() -> str:
     """Filtr kalit so'zlari matni."""
     custom_kws = get_custom_keywords()
-    custom_str = ", ".join(custom_kws) if custom_kws else "Hozircha qo'shilmagan"
+    custom_str = html.escape(", ".join(custom_kws[:40]), quote=False) if custom_kws else "Hozircha qo'shilmagan"
+    extra_note = f" ... (+{len(custom_kws) - 40} ta)" if len(custom_kws) > 40 else ""
     return (
         "🏷️ <b>METRO FILTR KALIT SO'ZLARI:</b>\n\n"
         "🚇 <b>Asosiy o'zaklar:</b> metro, metrosi, metropoliten, toshmetro, tashmetro, yerosti, yerusti metrosi\n\n"
-        "🚉 <b>Metro liniyalari va bekatlar:</b> Chilonzor, O'zbekiston, Yunusobod, Sergeli, Halqa yo'li va barcha 50+ bekat nomlari (ham lotin, ham kirill, ham yangi alifbo variantlari bilan).\n\n"
+        "🚉 <b>Metro liniyalari va bekatlar:</b> Chilonzor, O'zbekiston, Yunusobod, Sergeli, Halqa yo'li va barcha 50 ta bekat nomlari (ham lotin, ham kirill, ham yangi alifbo variantlari bilan).\n\n"
         "⚠️ <b>Hodisa belgilari:</b> to'xtab qoldi, nosozlik, kechikish, vagon, poyezd, rels, mashinist, tutun, tirbandlik, interval, chipta, turniket, tarif.\n\n"
         f"✨ <b>Qo'shimcha maxsus so'zlar ({len(custom_kws)} ta):</b>\n"
-        f"<code>{custom_str}</code>"
+        f"<code>{custom_str}{extra_note}</code>"
     )
 
 
@@ -199,7 +238,7 @@ def build_cache_text() -> str:
 # =========================================================================
 
 @router.message(StateFilter("*"), Command("close", "hide"))
-@router.message(StateFilter("*"), F.text.in_(["❌ Panelni yig'ish", "Panelni yig'ish", "❌ Panelni yopish", "Panelni yopish", "❌ Yopish", "Yopish", "❌ Panelni yigish", "Panelni yigish"]) | F.text.lower().contains("yopish") | F.text.lower().contains("yig'ish") | F.text.lower().contains("yigish"))
+@router.message(StateFilter("*"), F.text.in_(["❌ Panelni yig'ish", "Panelni yig'ish", "❌ Panelni yopish", "Panelni yopish", "❌ Yopish", "Yopish", "❌ Panelni yigish", "Panelni yigish"]))
 async def cmd_close_panel(message: Message, state: FSMContext) -> None:
     """Boshqaruv panelini yig'ish (bitta ixcham tugma holatiga keltirish)."""
     await state.clear()
@@ -212,13 +251,13 @@ async def cmd_close_panel(message: Message, state: FSMContext) -> None:
 
 @router.message(StateFilter("*"), Command("start", "menu", "panel", "dashboard", "cancel"))
 @router.message(StateFilter("*"), F.text.in_(["◀️ Asosiy menyu", "❌ Bekor qilish", "Bekor qilish", "Asosiy menyu"]))
-@router.message(StateFilter("*"), F.text.in_(["🎛 Panel", "🎛 Boshqaruv paneli", "Panel", "Boshqaruv", "🎛 Panelni ochish", "Panelni ochish"]) | F.text.lower().contains("ochish"))
+@router.message(StateFilter("*"), F.text.in_(["🎛 Panel", "🎛 Boshqaruv paneli", "Panel", "Boshqaruv", "🎛 Panelni ochish", "Panelni ochish"]))
 async def cmd_main_menu(message: Message, state: FSMContext) -> None:
     """Asosiy menyuga qaytish va FSM holatini bekor qilish."""
     await state.clear()
     await message.answer(
         build_dashboard_text(),
-        reply_markup=get_main_keyboard(),
+        reply_markup=_main_kb(message),
         parse_mode="HTML"
     )
 
@@ -227,6 +266,8 @@ async def cmd_main_menu(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter("*"), F.text.in_(["🔍 Tekshirish", "🔍 Hozir tekshirish"]))
 async def cmd_check_now(message: Message, state: FSMContext) -> None:
     """Barcha kuzatilayotgan manbalarni parallel tekshirish va yangi xabarlarni jo'natish."""
+    if not await _require_admin(message, state):
+        return
     await state.clear()
     if getattr(source_manager, "is_scanning", False):
         await message.answer(
@@ -276,77 +317,96 @@ async def cmd_today_news(message: Message, state: FSMContext) -> None:
             "<i>Bugun hozircha monitoring orqali yangi metro yangiligi aniqlanmadi.\n"
             f"Tizim {total_src} ta rasmiy va ommabop manbani 24/7 rejimida uzluksiz kuzatmoqda.</i>",
             parse_mode="HTML",
-            reply_markup=get_main_keyboard()
+            reply_markup=_main_kb(message)
         )
         return
 
     await message.answer(
         f"📅 <b>BUGUNGI METRO YANGILIKLARI ({now_str})</b>\n\n"
         f"Bugun jami <b>{len(events)} ta</b> metro yangiligi aniqlangan.\n"
-        "Manbalarning o'z asl matnlari va fotosuratlari bilan taqdim etilmoqda:",
+        "Tozalangan matnlar va fotosuratlari bilan taqdim etilmoqda:",
         parse_mode="HTML",
-        reply_markup=get_main_keyboard()
+        reply_markup=_main_kb(message)
     )
 
     for idx, ev in enumerate(events, 1):
-        title = html.escape(ev.get("title") or ev.get("ai_title", "Sarlavhasiz"), quote=False)
-        badge = html.escape(ev.get("ai_badge") or "🚇 METRO XABARI", quote=False)
-        raw_content = clean_raw_news_text(ev.get("content") or ev.get("ai_summary", ""))
-        content_safe = html.escape(safe_truncate_words(raw_content, 450), quote=False)
+        raw_title = (ev.get("ai_title") or ev.get("title") or "Sarlavhasiz").strip()
+        raw_body = (ev.get("ai_summary") or ev.get("content") or "").strip()
+        cleaned_body = _strip_duplicate_title_prefix(raw_title, clean_raw_news_text(raw_body))
+
+        title = html.escape(safe_truncate_words(raw_title, 140), quote=False)
+        content_safe = html.escape(safe_truncate_words(cleaned_body, 600), quote=False) if cleaned_body else ""
         source = html.escape(ev.get("source", "Noma'lum manba"), quote=False)
-        t_str = format_uz_time(ev.get("timestamp", 0), "%H:%M")
+        t_str = format_uz_time(ev.get("timestamp", 0), "%H:%M | %d.%m.%Y")
         url = ev.get("url", "")
-        image_url = ev.get("image_url", "")
 
         lines = [
-            f"🚇 <b>TOSHKENT METROSI | {badge}</b>\n",
-            f"📌 <b>{title}</b>\n"
+            "🚇 <b>METRO YANGILIK / MONITORING XABARI</b>\n",
+            f"📌 <b>Manba:</b> {source}",
+            f"🕒 <b>Vaqt:</b> {t_str}\n",
+            f"📰 <b>Sarlavha:</b>\n<b>{title}</b>\n",
         ]
         if content_safe and content_safe.lower() != title.lower():
-            lines.append(f"{content_safe}\n")
+            lines.append(f"📝 <b>Tafsilot:</b>\n{content_safe}\n")
 
-        lines.append(f"🕒 <b>Vaqt:</b> {t_str} | 🏛️ <b>Manba:</b> {source}")
+        lines.append("────────────────────────\n<i>⚡ Bugungi metro yangiligi.</i>")
         card_text = "\n".join(lines)
 
         item_kb = post_source_url_kb(url) if url else None
-
-        # Rasmni yuklab olib BufferedInputFile orqali yuborish
-        sent_photo = False
-        if image_url:
-            photo_file = await download_photo_file(image_url)
-            if photo_file:
-                try:
-                    await message.answer_photo(
-                        photo=photo_file,
-                        caption=card_text,
-                        parse_mode="HTML",
-                        reply_markup=item_kb
-                    )
-                    sent_photo = True
-                except Exception as pe:
-                    logger.warning(f"Rasm bilan yuborishda xatolik ({pe}), matn ko'rinishida yuboriladi")
-
-        if not sent_photo:
-            await message.answer(
-                text=card_text,
-                parse_mode="HTML",
-                reply_markup=item_kb,
-                disable_web_page_preview=False
-            )
+        await message.answer(
+            text=card_text,
+            parse_mode="HTML",
+            reply_markup=item_kb,
+            disable_web_page_preview=True
+        )
 
         if idx < len(events):
             await asyncio.sleep(0.3)
 
 
-@router.message(StateFilter("*"), Command("engine", "ai"))
+@router.message(StateFilter("*"), Command("engine", "ai", "ai_test"))
 async def cmd_engine_info(message: Message, state: FSMContext) -> None:
-    """Tahlil dvigateli holati haqida ma'lumot."""
+    """Tahlil dvigateli holati yoki /ai <matn> orqali AI tahlilini sinash."""
+    if not await _require_admin(message, state):
+        return
     await state.clear()
-    await message.answer(
-        build_engine_status_text(),
-        parse_mode="HTML",
-        reply_markup=get_main_keyboard()
+
+    test_text = ""
+    if message.text:
+        parts = message.text.split(maxsplit=1)
+        if len(parts) > 1:
+            test_text = parts[1].strip()
+
+    if not test_text:
+        await message.answer(
+            build_engine_status_text(),
+            parse_mode="HTML",
+            reply_markup=_main_kb(message)
+        )
+        return
+
+    wait_msg = await message.answer("🤖 <b>Matn AI va filtr orqali tahlil qilinmoqda...</b>", parse_mode="HTML")
+    filter_res = explain_filter(test_text, test_text)
+    sample_item = NewsItem(
+        title=safe_truncate_words(test_text, 120),
+        content=test_text,
+        url="https://tashmetro.uz",
+        source_name="Manual /ai Test",
+        tags=filter_res.get("tags") or ["#metro"],
     )
+    ai_res = await ai_analyzer.analyze_news(sample_item)
+    verdict = "✅ METROGA OID" if (filter_res["is_metro"] and ai_res.is_metro) else "❌ RAD ETILDI"
+    reply_txt = (
+        f"🤖 <b>AI VA FILTR TEST NATIJASI</b>\n\n"
+        f"• <b>Yakuniy qaror:</b> {verdict}\n"
+        f"• <b>Mahalliy filtr:</b> {'✅' if filter_res['is_metro'] else '❌'} ({html.escape(filter_res['reason'], quote=False)})\n"
+        f"• <b>AI ({html.escape(ai_res.provider_used, quote=False)}):</b> {'✅' if ai_res.is_metro else '❌'} "
+        f"(ishonch: {ai_res.confidence:.2f})\n"
+        f"• <b>AI sababi:</b> {html.escape(ai_res.reason, quote=False)}\n\n"
+        f"📌 <b>Tozalangan sarlavha:</b>\n{html.escape(ai_res.title, quote=False)}\n\n"
+        f"📝 <b>Tozalangan matn:</b>\n{html.escape(ai_res.summary, quote=False)}"
+    )
+    await wait_msg.edit_text(reply_txt, parse_mode="HTML")
 
 
 @router.message(StateFilter("*"), Command("history", "news"))
@@ -358,7 +418,7 @@ async def cmd_recent_news(message: Message, state: FSMContext) -> None:
         build_recent_news_text(),
         parse_mode="HTML",
         disable_web_page_preview=True,
-        reply_markup=get_main_keyboard()
+        reply_markup=_main_kb(message)
     )
 
 
@@ -375,14 +435,14 @@ def format_search_results_text(query: str, events: List[Dict]) -> str:
     lines = [f"🔎 <b>QIDIRUV NATIJALARI:</b> <i>«{q_safe}»</i> (Topildi: {len(events)} ta)\n"]
     for i, ev in enumerate(events, 1):
         t_str = format_uz_time(ev.get("timestamp", 0), "%H:%M | %d.%m")
-        title = html.escape(ev.get("title") or ev.get("ai_title", "Sarlavhasiz"), quote=False)
+        title = html.escape(ev.get("ai_title") or ev.get("title", "Sarlavhasiz"), quote=False)
         source = html.escape(ev.get("source", "Manba"), quote=False)
         line = ev.get("line") or ""
         station = ev.get("station") or ""
-        badge = ev.get("ai_badge") or line or "🚇 METRO"
-        st_info = f" | {station}" if station else ""
+        badge = html.escape(ev.get("ai_badge") or line or "🚇 METRO", quote=False)
+        st_info = f" | {html.escape(station, quote=False)}" if station else ""
         url = ev.get("url", "")
-        url_link = f' <a href="{url}">[Asl manba]</a>' if url else ""
+        url_link = f' <a href="{html.escape(url, quote=True)}">[Asl manba]</a>' if url else ""
         lines.append(f"<b>{i}. {badge}{st_info}</b> [{t_str}] <b>{source}</b>:\n{title}{url_link}\n")
 
     return "\n".join(lines)
@@ -405,7 +465,7 @@ async def cmd_search_news(message: Message, state: FSMContext) -> None:
             format_search_results_text(cmd_args, results),
             parse_mode="HTML",
             disable_web_page_preview=True,
-            reply_markup=get_main_keyboard()
+            reply_markup=_main_kb(message)
         )
         return
 
@@ -434,7 +494,7 @@ async def process_search_query(message: Message, state: FSMContext) -> None:
         format_search_results_text(query, results),
         parse_mode="HTML",
         disable_web_page_preview=True,
-        reply_markup=get_main_keyboard()
+        reply_markup=_main_kb(message)
     )
 
 
@@ -444,7 +504,7 @@ METRO_MAP_TEXT = (
     "Buyuk Ipak Yo'li — Pushkin — Hamid Olimjon — Amir Temur xiyoboni — Mustaqillik maydoni — Paxtakor — Xalqlar do'stligi — Milliy bog' — Novza — Mirzo Ulug'bek — Chilonzor — Olmazor — Choshtepa — O'zgarish — Sirg'ali — Yangihayot — Chinor\n\n"
     "🔵 <b>O'zbekiston yo'li (Ko'k liniya - 11 ta bekat):</b>\n"
     "Beruniy — Tinchlik — Chorsu — G'afur G'ulom — Alisher Navoiy — O'zbekiston — Kosmonavtlar — Oybek — Toshkent (Vokzal) — Mashinasozlar — Do'stlik\n\n"
-    "🟢 <b>Yunusobod yo'li (Yashil liniya - 8 ta bekat):</b>\n"
+    "🟢 <b>Yunusobod yo'li (Yashil liniya - 7 ta bekat):</b>\n"
     "Turkiston — Shahriston — Bodomzor — Minor — Abdulla Qodiriy — Yunus Rajabiy — Ming O'rik\n\n"
     "🟣 <b>Yerusti halqa yo'li (30 yillik yo'li - 14 ta bekat):</b>\n"
     "Texnopark (1) — Yashnobod (2) — Tuzel (3) — Olmos (4) — Rohat (5) — Yangiobod (6) — Qo'yliq (7) — Matonat (8) — Qiyot (9) — Tolariq (10) — Xonobod (11) — Quruvchilar (12) — Turon (13) — Qipchoq (14)\n\n"
@@ -511,7 +571,7 @@ async def cmd_status(message: Message, state: FSMContext) -> None:
     await message.answer(
         build_status_text(),
         parse_mode="HTML",
-        reply_markup=get_main_keyboard()
+        reply_markup=_main_kb(message)
     )
 
 
@@ -519,6 +579,8 @@ async def cmd_status(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter("*"), F.text == "🌐 Manbalar")
 async def cmd_sources_menu(message: Message, state: FSMContext) -> None:
     """Manbalar bo'limi Reply klaviaturasini ochish."""
+    if not await _require_admin(message, state):
+        return
     await state.clear()
     tg_count = len(source_manager.telegram_channels)
     web_count = len(source_manager.web_sources)
@@ -537,6 +599,8 @@ async def cmd_sources_menu(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter("*"), F.text.startswith("📱 Telegram"))
 async def cmd_list_tg_channels(message: Message, state: FSMContext) -> None:
     """Barcha kuzatilayotgan Telegram kanallari ro'yxatini matn ko'rinishida chiqarish."""
+    if not await _require_admin(message, state):
+        return
     await state.clear()
     channels = source_manager.telegram_channels
     tg_count = len(channels)
@@ -549,8 +613,8 @@ async def cmd_list_tg_channels(message: Message, state: FSMContext) -> None:
         lines = [f"📱 <b>TELEGRAM KANALLAR RO'YXATI ({idx}/{len(chunks)}):</b>\n"]
         for c_idx, ch in enumerate(chunk, (idx - 1) * chunk_size + 1):
             name = html.escape(ch.get("name", "Kanal"), quote=False)
-            user = ch.get("username", "")
-            lines.append(f"<b>{c_idx}.</b> {name} — <a href=\"https://t.me/{user}\">@{user}</a>")
+            user = html.escape(ch.get("username", ""), quote=True)
+            lines.append(f"<b>{c_idx}.</b> {name} — <a href=\"https://t.me/{user}\">@{html.escape(ch.get('username', ''), quote=False)}</a>")
         await message.answer(
             "\n".join(lines),
             parse_mode="HTML",
@@ -562,6 +626,8 @@ async def cmd_list_tg_channels(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter("*"), F.text.startswith("💻 Saytlar") | F.text.startswith("💻 Veb-saytlar"))
 async def cmd_list_web_sources(message: Message, state: FSMContext) -> None:
     """Barcha kuzatilayotgan Veb-saytlar ro'yxatini matn ko'rinishida chiqarish."""
+    if not await _require_admin(message, state):
+        return
     await state.clear()
     websites = source_manager.web_sources
     tg_count = len(source_manager.telegram_channels)
@@ -571,8 +637,8 @@ async def cmd_list_web_sources(message: Message, state: FSMContext) -> None:
     for idx, site in enumerate(websites, 1):
         name = html.escape(site.get("name", "Sayt"), quote=False)
         url = site.get("url", "")
-        src_type = site.get("type", "rss").upper()
-        lines.append(f"<b>{idx}.</b> <b>{name}</b> ({src_type}) — <a href=\"{url}\">{url}</a>")
+        src_type = html.escape(site.get("type", "rss").upper(), quote=False)
+        lines.append(f"<b>{idx}.</b> <b>{name}</b> ({src_type}) — <a href=\"{html.escape(url, quote=True)}\">{html.escape(url, quote=False)}</a>")
 
     lines.append(
         "\n⚡ <i>Veb-saytlardan chiqqan barcha maqolalarning asosiy rasmlari Open Graph (og:image) orqali avtomatik yuklab olinadi.</i>"
@@ -589,6 +655,8 @@ async def cmd_list_web_sources(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter("*"), F.text.in_(["➕ Kanal", "➕ Kanal qo'shish"]))
 async def cmd_add_tg_start(message: Message, state: FSMContext) -> None:
     """Telegram kanal qo'shish so'rovini boshlash."""
+    if not await _require_admin(message, state):
+        return
     await state.set_state(AdminStates.waiting_for_tg_username)
     await message.answer(
         "➕ <b>YANGI TELEGRAM KANAL QO'SHISH:</b>\n\n"
@@ -602,14 +670,16 @@ async def cmd_add_tg_start(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter(AdminStates.waiting_for_tg_username))
 async def process_add_tg_username(message: Message, state: FSMContext) -> None:
     """Telegram kanal username kiritilganda tekshirish va saqlash."""
-    username = message.text.strip().replace("https://t.me/", "").replace("t.me/", "")
-    status_msg = await message.answer(f"⏳ <b>@{username} tekshirilmoqda...</b>", parse_mode="HTML")
+    if not await _require_admin(message, state):
+        return
+    username = (message.text or "").strip().replace("https://t.me/", "").replace("t.me/", "")
+    status_msg = await message.answer(f"⏳ <b>@{html.escape(username, quote=False)} tekshirilmoqda...</b>", parse_mode="HTML")
     
     test_res = await source_manager.test_single_source(username)
     if not test_res.get("success"):
         await status_msg.edit_text(
             f"❌ <b>Kanalni qo'shib bo'lmadi!</b>\n"
-            f"Sabab: Kanal ochiq (public) emas yoki xatolik: {test_res.get('error')}",
+            f"Sabab: Kanal ochiq (public) emas yoki xatolik: {html.escape(str(test_res.get('error', '')), quote=False)}",
             parse_mode="HTML"
         )
         return
@@ -625,19 +695,21 @@ async def process_add_tg_username(message: Message, state: FSMContext) -> None:
     if success:
         await status_msg.edit_text(
             f"✅ <b>Muvaffaqiyatli!</b>\n\n"
-            f"{msg}\n"
+            f"{html.escape(msg, quote=False)}\n"
             f"Oxirgi olingan postlar soni: <b>{test_res.get('total_fetched')} ta</b>\n"
             f"Endi ushbu kanal 24/7 monitoring ro'yxatiga kiritildi.",
             parse_mode="HTML"
         )
     else:
-        await status_msg.edit_text(f"⚠️ {msg}", parse_mode="HTML")
+        await status_msg.edit_text(f"⚠️ {html.escape(msg, quote=False)}", parse_mode="HTML")
     await message.answer("Boshqaruv menyusi:", reply_markup=get_sources_reply_keyboard(tg_count, web_count))
 
 
 @router.message(StateFilter("*"), F.text.in_(["➕ Sayt", "➕ Sayt qo'shish"]))
 async def cmd_add_web_start(message: Message, state: FSMContext) -> None:
     """Veb-sayt qo'shish so'rovini boshlash."""
+    if not await _require_admin(message, state):
+        return
     await state.set_state(AdminStates.waiting_for_web_name)
     await message.answer(
         "➕ <b>YANGI VEB-SAYT QO'SHISH (1/3 QADAM):</b>\n\n"
@@ -650,7 +722,9 @@ async def cmd_add_web_start(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter(AdminStates.waiting_for_web_name))
 async def process_add_web_name(message: Message, state: FSMContext) -> None:
     """Sayt nomi qabul qilinganda."""
-    await state.update_data(web_name=message.text.strip())
+    if not await _require_admin(message, state):
+        return
+    await state.update_data(web_name=(message.text or "").strip())
     await state.set_state(AdminStates.waiting_for_web_url)
     await message.answer(
         "🌐 <b>2/3 QADAM:</b>\n\n"
@@ -663,7 +737,9 @@ async def process_add_web_name(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter(AdminStates.waiting_for_web_url))
 async def process_add_web_url(message: Message, state: FSMContext) -> None:
     """Sayt URL manzili qabul qilinganda."""
-    await state.update_data(web_url=message.text.strip())
+    if not await _require_admin(message, state):
+        return
+    await state.update_data(web_url=(message.text or "").strip())
     await state.set_state(AdminStates.waiting_for_web_feed)
     await message.answer(
         "📡 <b>3/3 QADAM:</b>\n\n"
@@ -676,8 +752,10 @@ async def process_add_web_url(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter(AdminStates.waiting_for_web_feed))
 async def process_add_web_feed(message: Message, state: FSMContext) -> None:
     """Sayt Feed manzili qabul qilinganda saqlash."""
+    if not await _require_admin(message, state):
+        return
     data = await state.get_data()
-    feed_url = message.text.strip()
+    feed_url = (message.text or "").strip()
     name = data.get("web_name", "Yangi Sayt")
     url = data.get("web_url", "")
     await state.clear()
@@ -690,19 +768,21 @@ async def process_add_web_feed(message: Message, state: FSMContext) -> None:
     if success:
         await status_msg.edit_text(
             f"✅ <b>Muvaffaqiyatli qo'shildi!</b>\n\n"
-            f"Sayt: <b>{name}</b>\n"
-            f"URL: {url}\n"
-            f"RSS: {feed_url}",
+            f"Sayt: <b>{html.escape(name, quote=False)}</b>\n"
+            f"URL: {html.escape(url, quote=False)}\n"
+            f"RSS: {html.escape(feed_url, quote=False)}",
             parse_mode="HTML"
         )
     else:
-        await status_msg.edit_text(f"⚠️ {msg}", parse_mode="HTML")
+        await status_msg.edit_text(f"⚠️ {html.escape(msg, quote=False)}", parse_mode="HTML")
     await message.answer("Boshqaruv menyusi:", reply_markup=get_sources_reply_keyboard(tg_count, web_count))
 
 
 @router.message(StateFilter("*"), F.text.in_(["🔍 Manbani tekshirish", "🔍 Manba tekshirish"]))
 async def cmd_test_source_prompt(message: Message, state: FSMContext) -> None:
     """Manbani testlash uchun nom so'rash."""
+    if not await _require_admin(message, state):
+        return
     await state.set_state(AdminStates.waiting_for_test_source)
     await message.answer(
         "🔍 <b>MANBANI TEKSHIRIB KO'RISH:</b>\n\n"
@@ -715,24 +795,26 @@ async def cmd_test_source_prompt(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter(AdminStates.waiting_for_test_source))
 async def process_test_source(message: Message, state: FSMContext) -> None:
     """Manbani testlash natijasini ko'rsatish."""
-    ident = message.text.strip()
+    if not await _require_admin(message, state):
+        return
+    ident = (message.text or "").strip()
     await state.clear()
-    status_msg = await message.answer(f"⏳ <b>'{ident}' tekshirilmoqda...</b>", parse_mode="HTML")
+    status_msg = await message.answer(f"⏳ <b>'{html.escape(ident, quote=False)}' tekshirilmoqda...</b>", parse_mode="HTML")
     res = await source_manager.test_single_source(ident)
     tg_count = len(source_manager.telegram_channels)
     web_count = len(source_manager.web_sources)
 
     if not res.get("success"):
         await status_msg.edit_text(
-            f"❌ Xatolik yuz berdi: {res.get('error')}",
+            f"❌ Xatolik yuz berdi: {html.escape(str(res.get('error', '')), quote=False)}",
             parse_mode="HTML"
         )
         await message.answer("Boshqaruv menyusi:", reply_markup=get_sources_reply_keyboard(tg_count, web_count))
         return
 
     text = (
-        f"✅ <b>Tekshiruv natijasi:</b> {res.get('source_name')}\n"
-        f"• Turi: <b>{res.get('source_type')}</b>\n"
+        f"✅ <b>Tekshiruv natijasi:</b> {html.escape(str(res.get('source_name', '')), quote=False)}\n"
+        f"• Turi: <b>{html.escape(str(res.get('source_type', '')), quote=False)}</b>\n"
         f"• Olingan so'nggi postlar: <b>{res.get('total_fetched')} ta</b>\n"
         f"• Metroga oid yangiliklar: <b>{res.get('metro_found')} ta</b>\n\n"
     )
@@ -740,7 +822,7 @@ async def process_test_source(message: Message, state: FSMContext) -> None:
     if samples:
         text += "<b>Oxirgi postlardan namunalar:</b>\n"
         for s in samples[:3]:
-            text += f"• <i>{html.escape(s.title[:80])}</i>\n"
+            text += f"• <i>{html.escape(s.title[:80], quote=False)}</i>\n"
 
     await status_msg.edit_text(text, parse_mode="HTML")
     await message.answer("Boshqaruv menyusi:", reply_markup=get_sources_reply_keyboard(tg_count, web_count))
@@ -750,6 +832,8 @@ async def process_test_source(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter("*"), F.text == "⚙️ Sozlamalar")
 async def cmd_settings_menu(message: Message, state: FSMContext) -> None:
     """Sozlamalar bo'limi Reply klaviaturasini ochish."""
+    if not await _require_admin(message, state):
+        return
     await state.clear()
     await message.answer(
         build_settings_text(),
@@ -761,6 +845,8 @@ async def cmd_settings_menu(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter("*"), F.text.in_(["▶️ Kuzatuvni yoqish", "⏸️ Kuzatuvni to'xtatish", "▶️ Monitoringni yoqish", "⏸️ Monitoringni to'xtatish"]))
 async def cmd_toggle_monitoring(message: Message, state: FSMContext) -> None:
     """Monitoringni to'xtatish yoki qayta yoqish."""
+    if not await _require_admin(message, state):
+        return
     await state.clear()
     is_paused = source_manager.toggle_pause()
     state_word = "vaqtincha to'xtatildi (Pause)" if is_paused else "qayta ishga tushirildi (24/7 Faol)"
@@ -775,6 +861,8 @@ async def cmd_toggle_monitoring(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter("*"), F.text == "🩺 Diagnostika")
 async def cmd_diagnostics(message: Message, state: FSMContext) -> None:
     """Tizim diagnostikasi va Telegram API ping kechikishini o'lchash."""
+    if not await _require_admin(message, state):
+        return
     await state.clear()
     t_start = time.time()
     ping_msg = await message.answer("📡 Server va Telegram API bilan aloqa tekshirilmoqda...")
@@ -819,8 +907,10 @@ INTERVAL_PRESETS = {
 )
 async def cmd_set_interval(message: Message, state: FSMContext) -> None:
     """Tekshirish intervalini o'zgartirish (30s, 60s, 90s, 120s, 3 min, 5 min, 10 min)."""
+    if not await _require_admin(message, state):
+        return
     await state.clear()
-    txt = message.text.strip()
+    txt = (message.text or "").strip()
 
     new_int = None
     if txt in INTERVAL_PRESETS:
@@ -859,6 +949,8 @@ async def cmd_set_interval(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter("*"), F.text == "🏷️ Kalit so'zlar")
 async def cmd_keywords_menu(message: Message, state: FSMContext) -> None:
     """Kalit so'zlar menyusi."""
+    if not await _require_admin(message, state):
+        return
     await state.clear()
     await message.answer(
         build_keywords_text(),
@@ -870,6 +962,8 @@ async def cmd_keywords_menu(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter("*"), F.text.in_(["➕ So'z qo'shish", "➕ Yangi kalit so'z qo'shish"]))
 async def cmd_add_keyword_start(message: Message, state: FSMContext) -> None:
     """Yangi kalit so'z kiritish so'rovi."""
+    if not await _require_admin(message, state):
+        return
     await state.set_state(AdminStates.waiting_for_new_keyword)
     await message.answer(
         "➕ <b>YANGI KALIT SO'Z QO'SHISH:</b>\n\n"
@@ -882,12 +976,14 @@ async def cmd_add_keyword_start(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter(AdminStates.waiting_for_new_keyword))
 async def process_add_keyword(message: Message, state: FSMContext) -> None:
     """Kalit so'zni saqlash."""
-    kw = message.text.strip()
+    if not await _require_admin(message, state):
+        return
+    kw = (message.text or "").strip()
     await state.clear()
     success = add_custom_keyword(kw)
     if success:
         await message.answer(
-            f"✅ <b>'{kw}'</b> kalit so'zi muvaffaqiyatli qo'shildi va filtrga kiritildi!",
+            f"✅ <b>'{html.escape(kw, quote=False)}'</b> kalit so'zi muvaffaqiyatli qo'shildi va filtrga kiritildi!",
             parse_mode="HTML",
             reply_markup=get_keywords_reply_keyboard()
         )
@@ -901,10 +997,12 @@ async def process_add_keyword(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter("*"), F.text.in_(["🔍 Matnni tekshirish", "🔍 Matn tekshirish"]))
 async def cmd_test_text_start(message: Message, state: FSMContext) -> None:
     """Matnni filtrdan tekshirish so'rovi."""
+    if not await _require_admin(message, state):
+        return
     await state.set_state(AdminStates.waiting_for_test_text)
     await message.answer(
         "🔍 <b>MATNNI FILTRDAN TEKSHIRISH:</b>\n\n"
-        "Ixtiyoriy xabar matnini yuboring. Tizim uning metroga aloqadorligi va dublikat tahlilini ko'rsatib beradi:",
+        "Ixtiyoriy xabar matnini yuboring. Tizim uning metroga aloqadorligi, AI tahlili va dublikat holatini ko'rsatib beradi:",
         parse_mode="HTML",
         reply_markup=get_cancel_keyboard()
     )
@@ -912,22 +1010,28 @@ async def cmd_test_text_start(message: Message, state: FSMContext) -> None:
 
 @router.message(StateFilter(AdminStates.waiting_for_test_text))
 async def process_test_text(message: Message, state: FSMContext) -> None:
-    """Yuborilgan matnni filtr va dublikat tahlilidan o'tkazish."""
-    text = message.text.strip()
+    """Yuborilgan matnni filtr, AI va dublikat tahlilidan o'tkazish."""
+    if not await _require_admin(message, state):
+        return
+    text = (message.text or "").strip()
     await state.clear()
 
     analysis = explain_filter(text, text)
     is_metro = analysis.get("is_metro", False)
     tags = analysis.get("tags", [])
-    reason = analysis.get("reason", "")
+    reason = html.escape(str(analysis.get("reason", "")), quote=False)
     matched = analysis.get("matched", [])
 
     is_dup, dup_source, sim = deduplicator.is_duplicate(text, text, "Manual")
 
     verdict_icon = "🟢 QABUL QILINADI (METROGA OID)" if is_metro else "🔴 RAD ETILADI (METROGA ALOQADOR EMAS)"
-    tags_str = " ".join(tags) if tags else "Mavjud emas"
-    matched_str = ", ".join(matched) if matched else "Mos keluvchi belgilar yo'q"
-    dup_str = f"⚠️ Ha! (Asl manba: {dup_source}, o'xshashlik: {sim*100:.1f}%)" if is_dup else f"✅ Yo'q (Maksimal o'xshashlik: {sim*100:.1f}%)"
+    tags_str = html.escape(" ".join(tags), quote=False) if tags else "Mavjud emas"
+    matched_str = html.escape(", ".join(str(m) for m in matched), quote=False) if matched else "Mos keluvchi belgilar yo'q"
+    dup_str = (
+        f"⚠️ Ha! (Asl manba: {html.escape(str(dup_source or ''), quote=False)}, o'xshashlik: {sim*100:.1f}%)"
+        if is_dup
+        else f"✅ Yo'q (Maksimal o'xshashlik: {sim*100:.1f}%)"
+    )
 
     result_text = (
         "🔍 <b>FILTR TAHLILI NATIJASI:</b>\n\n"
@@ -944,6 +1048,8 @@ async def process_test_text(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter("*"), F.text.in_(["🧹 Kesh", "🧹 Keshni tozalash"]))
 async def cmd_cache_menu(message: Message, state: FSMContext) -> None:
     """Kesh bo'limi Reply klaviaturasini ochish."""
+    if not await _require_admin(message, state):
+        return
     await state.clear()
     await message.answer(
         build_cache_text(),
@@ -955,6 +1061,8 @@ async def cmd_cache_menu(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter("*"), F.text.in_(["🗑️ Postlar keshi", "🗑️ Ko'rilgan postlar keshini tozalash"]))
 async def cmd_clear_seen_cache(message: Message, state: FSMContext) -> None:
     """Seen posts keshini tozalash."""
+    if not await _require_admin(message, state):
+        return
     await state.clear()
     c = storage.clear()
     await message.answer(
@@ -967,6 +1075,8 @@ async def cmd_clear_seen_cache(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter("*"), F.text.in_(["🧠 Dublikat izlari", "🧠 Antidublikat xotirasini tozalash"]))
 async def cmd_clear_dedup_cache(message: Message, state: FSMContext) -> None:
     """Antidublikat izlarini tozalash."""
+    if not await _require_admin(message, state):
+        return
     await state.clear()
     c = deduplicator.clear_history()
     await message.answer(
@@ -979,6 +1089,8 @@ async def cmd_clear_dedup_cache(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter("*"), F.text.in_(["🧹 Barcha kesh", "🧹 BARCHA keshni tozalash"]))
 async def cmd_clear_all_cache(message: Message, state: FSMContext) -> None:
     """Barcha keshni tozalash."""
+    if not await _require_admin(message, state):
+        return
     await state.clear()
     c1 = storage.clear()
     c2 = deduplicator.clear_history()
@@ -994,6 +1106,8 @@ async def cmd_clear_all_cache(message: Message, state: FSMContext) -> None:
 @router.message(StateFilter("*"), F.text.in_(["🔄 Yangilash", "🔄 Loglarni yangilash"]))
 async def cmd_system_logs(message: Message, state: FSMContext) -> None:
     """Tizim loglarini ko'rsatish va yangilash."""
+    if not await _require_admin(message, state):
+        return
     await state.clear()
     logs_text = html.escape(get_recent_logs(lines=25))
     text = (
@@ -1007,9 +1121,9 @@ async def cmd_system_logs(message: Message, state: FSMContext) -> None:
 async def cmd_get_id(message: Message) -> None:
     """Joriy chat yoki guruh identifikatorini aniqlash."""
     chat = message.chat
-    chat_type = chat.type
+    chat_type = html.escape(str(chat.type), quote=False)
     chat_id = chat.id
-    chat_title = chat.title or chat.full_name or "Chat"
+    chat_title = html.escape(str(chat.title or chat.full_name or "Chat"), quote=False)
     
     await message.answer(
         f"📋 <b>CHAT MA'LUMOTLARI:</b>\n\n"
@@ -1018,13 +1132,49 @@ async def cmd_get_id(message: Message) -> None:
         f"🆔 <b>Chat ID:</b> <code>{chat_id}</code>\n\n"
         f"💡 <i>Guruhga xabarlar borishi uchun ushbu ID ni .env faylidagi <code>GROUP_ID={chat_id}</code> qatoriga qo'ying.</i>",
         parse_mode="HTML",
-        reply_markup=get_main_keyboard()
+        reply_markup=_main_kb(message)
     )
 
 
 # =========================================================================
-# OLDIN YUBORILGAN INLINE TUGMALAR UCHUN XAVFSIZ CALLBACK HANDLER
+# POST OSTIDAGI INLINE TUGMALAR HANDLERLARI
 # =========================================================================
+
+@router.callback_query(F.data == "btn_check_now")
+async def cb_check_now(call: CallbackQuery) -> None:
+    """Post ostidagi '🔄 Qayta tekshirish' tugmasi bosilganda."""
+    uid = call.from_user.id if call.from_user else None
+    if not is_admin_user(uid):
+        await call.answer("⛔ Ushbu tugma faqat adminlar uchun!", show_alert=True)
+        return
+    if getattr(source_manager, "is_scanning", False):
+        await call.answer("⏳ Tekshiruv allaqachon ketmoqda...", show_alert=True)
+        return
+
+    await call.answer("🔄 Manbalar tekshirilmoqda...")
+    try:
+        new_alerts, stats = await source_manager.scan_all_sources()
+        for idx, item in enumerate(new_alerts, 1):
+            await send_metro_alert(call.bot, item)
+            if idx < len(new_alerts):
+                await asyncio.sleep(0.5)
+        if call.message:
+            await call.message.answer(
+                f"✅ <b>Tekshiruv yakunlandi!</b> ({stats['elapsed_seconds']}s)\n"
+                f"🚨 Yangi metro xabarlari: <b>{stats['metro_alerts_found']} ta</b>",
+                parse_mode="HTML"
+            )
+    except Exception as e:
+        logger.error(f"Callback qayta tekshirishda xatolik: {e}")
+
+
+@router.callback_query(F.data == "btn_status")
+async def cb_status(call: CallbackQuery) -> None:
+    """Post ostidagi '📊 Tizim holati' tugmasi bosilganda."""
+    await call.answer()
+    if call.message:
+        await call.message.answer(build_status_text(), parse_mode="HTML")
+
 
 @router.callback_query()
 async def safe_fallback_callback(call: CallbackQuery) -> None:

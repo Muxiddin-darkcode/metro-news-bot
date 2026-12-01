@@ -7,33 +7,52 @@ from aiogram.types import (
 )
 from config import settings
 
-def get_main_keyboard() -> ReplyKeyboardMarkup:
+def get_main_keyboard(is_admin: bool = True) -> ReplyKeyboardMarkup:
     """
     Asosiy Reply klaviatura menyusi (ekranning pastida doimiy turuvchi).
-    Qisqa, ixcham va rangli tugmalar (style: primary/success/danger).
+    Adminlar uchun to'liq boshqaruv, oddiy yo'lovchilar uchun ommaviy bo'limlar ko'rsatiladi.
     """
-    kb = [
-        [
-            KeyboardButton(text="🔍 Tekshirish", style="success"),
-            KeyboardButton(text="📅 Bugungi xabarlar", style="primary")
-        ],
-        [
-            KeyboardButton(text="📰 So'nggi xabarlar", style="primary"),
-            KeyboardButton(text="🔎 Qidirish", style="primary")
-        ],
-        [
-            KeyboardButton(text="🗺️ Metro xaritasi", style="primary"),
-            KeyboardButton(text="⏰ Ish vaqti va tariflar", style="primary")
-        ],
-        [
-            KeyboardButton(text="🌐 Manbalar", style="primary"),
-            KeyboardButton(text="⚙️ Sozlamalar", style="primary")
-        ],
-        [
-            KeyboardButton(text="📊 Tizim holati", style="primary"),
-            KeyboardButton(text="❌ Panelni yig'ish", style="danger")
+    if is_admin:
+        kb = [
+            [
+                KeyboardButton(text="🔍 Tekshirish", style="success"),
+                KeyboardButton(text="📅 Bugungi xabarlar", style="primary")
+            ],
+            [
+                KeyboardButton(text="📰 So'nggi xabarlar", style="primary"),
+                KeyboardButton(text="🔎 Qidirish", style="primary")
+            ],
+            [
+                KeyboardButton(text="🗺️ Metro xaritasi", style="primary"),
+                KeyboardButton(text="⏰ Ish vaqti va tariflar", style="primary")
+            ],
+            [
+                KeyboardButton(text="🌐 Manbalar", style="primary"),
+                KeyboardButton(text="⚙️ Sozlamalar", style="primary")
+            ],
+            [
+                KeyboardButton(text="📊 Tizim holati", style="primary"),
+                KeyboardButton(text="❌ Panelni yig'ish", style="danger")
+            ]
         ]
-    ]
+    else:
+        kb = [
+            [
+                KeyboardButton(text="📅 Bugungi xabarlar", style="primary"),
+                KeyboardButton(text="📰 So'nggi xabarlar", style="primary")
+            ],
+            [
+                KeyboardButton(text="🔎 Qidirish", style="primary"),
+                KeyboardButton(text="🗺️ Metro xaritasi", style="primary")
+            ],
+            [
+                KeyboardButton(text="⏰ Ish vaqti va tariflar", style="primary"),
+                KeyboardButton(text="📊 Tizim holati", style="primary")
+            ],
+            [
+                KeyboardButton(text="❌ Panelni yig'ish", style="danger")
+            ]
+        ]
     return ReplyKeyboardMarkup(keyboard=kb, resize_keyboard=True, is_persistent=False)
 
 

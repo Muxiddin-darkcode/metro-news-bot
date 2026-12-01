@@ -50,10 +50,45 @@ def _parse_telegram_html(
         time_el = post.find("time")
         published_at = time_el.get("datetime") if time_el else None
 
-        # Sarlavha uchun matnning birinchi qatorini olamiz
+        # Sarlavha va matnni toza, so'zni uzmasdan ajratib olish
         lines = [l.strip() for l in text.split("\n") if l.strip()]
-        title = lines[0][:150] if lines else f"Telegram xabari (@{clean_username})"
-        content = "\n".join(lines[1:]) if len(lines) > 1 else text
+        # Boshidagi faqat heshteg yoki @kanaldan iborat shovqin qatorlarni o'tkazib yuborish
+        while len(lines) > 1 and (
+            lines[0].startswith("#")
+            or lines[0].startswith("@")
+            or len(re.sub(r'[^\w]', '', lines[0])) < 4
+        ):
+            lines.pop(0)
+
+        if not lines:
+            title = f"Telegram xabari (@{clean_username})"
+            content = text
+        elif len(lines) == 1:
+            single = lines[0]
+            # Birinchi jumlani yoki so'z chegarasida qisqa sarlavhani ajratish
+            sent_m = re.match(r'^(.{20,140}?[.!?])(?:\s+|$)', single)
+            if sent_m:
+                title = sent_m.group(1).strip()
+                rest = single[sent_m.end():].strip()
+                content = rest if rest else single
+            elif len(single) > 140:
+                cut = single[:140]
+                sp = cut.rfind(" ")
+                title = (cut[:sp] if sp > 60 else cut).rstrip(" ,;:-—") + "..."
+                content = single
+            else:
+                title = single
+                content = ""
+        else:
+            first = lines[0]
+            if len(first) > 140:
+                cut = first[:140]
+                sp = cut.rfind(" ")
+                title = (cut[:sp] if sp > 60 else cut).rstrip(" ,;:-—") + "..."
+                content = "\n".join(lines)
+            else:
+                title = first
+                content = "\n".join(lines[1:])
 
         # Manba nomini chiroyli formatlash
         if not channel_name or channel_name.strip().lstrip("@").lower() == clean_username.lower():

@@ -13,6 +13,8 @@ from parsers.web_scrapers import fetch_rss_source, fetch_html_source, extract_og
 from core.storage import storage
 from core.filter import is_metro_related
 from core.deduplicator import deduplicator
+from core.formatter import parse_published_datetime
+from core.ai_analyzer import ai_analyzer
 
 class SourceManager:
     """
@@ -308,13 +310,11 @@ class SourceManager:
 
                     # 1.5-qadam: Eski tarixiy postlarni chetlatish (48 soatdan eski xabarlar ogohlantirilmaydi)
                     if item.published_at:
-                        try:
-                            pub_dt = datetime.datetime.fromisoformat(item.published_at.replace("Z", "+00:00"))
+                        pub_dt = parse_published_datetime(item.published_at)
+                        if pub_dt is not None:
                             now_dt = datetime.datetime.now(datetime.timezone.utc)
                             if (now_dt - pub_dt).total_seconds() > 48 * 3600:
                                 continue
-                        except Exception:
-                            pass
 
                     # 2-qadam: Metroga tegishlimi?
                     is_metro, tags = is_metro_related(item.title, item.content)
@@ -334,23 +334,30 @@ class SourceManager:
                         )
                         continue
 
-                    # Veb-sayt maqolalaridan fotosuratni Open Graph (og:image) orqali yuklab olish
-                    if not item.image_url and item.url and item.url.startswith("http"):
-                        try:
-                            found_img = await extract_og_image(client, item.url)
-                            if found_img:
-                                item.image_url = found_img
-                                logger.info(f"Veb maqoladan fotosurat ajratib olindi: {item.source_name} -> {found_img}")
-                        except Exception as ie:
-                            logger.debug(f"Web rasm olishda xatolik ({item.url}): {ie}")
+                    # 3.5-qadam: AI Semantik Verifikatsiya va Matn Sifatini Oshirish
+                    ai_res = await ai_analyzer.analyze_news(item)
+                    if not ai_res.is_metro:
+                        logger.info(
+                            f"AI soxta/metrodan tashqari xabarni rad etdi: '{item.title[:60]}...' "
+                            f"(Sabab: {ai_res.reason}, Ishonch: {ai_res.confidence:.2f})"
+                        )
+                        continue
+                    item.ai_result = ai_res
 
-                    # Yangi noyob metro hodisasi deb ro'yxatga olamiz
+                    # Yangi noyob metro hodisasi deb ro'yxatga olamiz (rasmsiz format)
                     deduplicator.register_event(
                         item.title, item.content, item.source_name, item.url,
-                        image_url=item.image_url or ""
+                        ai_title=ai_res.title,
+                        ai_summary=ai_res.summary,
+                        ai_badge=ai_res.badge,
+                        image_url="",
+                        line=ai_res.line,
+                        station=ai_res.station,
+                        topic=ai_res.topic,
+                        is_resolution=ai_res.is_resolution,
                     )
                     new_metro_alerts.append(item)
-                    logger.info(f"🚨 YANGI METRO XABARI TOPILDI: {item.source_name} -> {item.title[:70]}")
+                    logger.info(f"🚨 YANGI METRO XABARI TOPILDI: {item.source_name} -> {ai_res.title[:70]}")
 
                 # Barcha o'zgarishlarni asinxron tarzda bir marta diskka yozamiz
                 await storage.save_async()

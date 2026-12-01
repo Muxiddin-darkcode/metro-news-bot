@@ -32,7 +32,18 @@ class Settings(BaseSettings):
     # Parsing limits
     MAX_SEEN_CACHE_SIZE: int = 5000
     REQUEST_TIMEOUT: float = 10.0
-    AI_ENABLED: bool = False
+
+    # AI Tahlilchi va Matn Sifatini Oshirish (Gemini + OpenRouter Fallback)
+    AI_ENABLED: bool = True
+    GEMINI_API_KEY: str = ""
+    GEMINI_MODEL: str = "gemini-2.0-flash"
+    OPENROUTER_API_KEY: str = ""
+    OPENROUTER_MODEL: str = "google/gemini-2.0-flash-001"
+    AI_TIMEOUT: float = 15.0
+    AI_MIN_CONFIDENCE: float = 0.70
+
+    # Ixtiyoriy HTTP health/logs endpointlari uchun token
+    HEALTH_AUTH_TOKEN: str = ""
 
     model_config = SettingsConfigDict(
         env_file=str(BASE_DIR / ".env"),

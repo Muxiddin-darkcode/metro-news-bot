@@ -113,6 +113,14 @@ async def start_health_server():
     port = int(os.environ.get("PORT", 8080))
     app = web.Application()
 
+    def _is_http_authorized(req: web.Request) -> bool:
+        token = (settings.HEALTH_AUTH_TOKEN or "").strip()
+        if not token:
+            return False
+        auth_header = req.headers.get("Authorization", "")
+        query_token = req.query.get("token", "")
+        return auth_header == f"Bearer {token}" or query_token == token
+
     async def handle_root(req):
         return web.Response(text="🚇 Metro News Monitoring Bot is Running 24/7!")
 
@@ -120,6 +128,8 @@ async def start_health_server():
         return web.Response(text="OK")
 
     async def handle_logs(req):
+        if not _is_http_authorized(req):
+            return web.Response(status=403, text="Forbidden: HEALTH_AUTH_TOKEN talab qilinadi.")
         return web.Response(
             text="\n".join(log_buffer) if log_buffer else "Hali loglar yo'q.",
             content_type="text/plain",
@@ -127,14 +137,19 @@ async def start_health_server():
         )
 
     async def handle_status(req):
+        base_lines = [
+            f"Bot Token bor: {bool(settings.BOT_TOKEN and 'YOUR' not in settings.BOT_TOKEN)}",
+            f"Manbalar soni: {len(source_manager.telegram_channels) + len(source_manager.web_sources)}",
+            f"Manbalar tekshiruvi: {source_manager.last_check_duration:.2f}s ketdi",
+        ]
+        if _is_http_authorized(req):
+            base_lines.extend([
+                f"Adminlar: {settings.admin_id_list}",
+                f"Guruhlar: {settings.group_id_list}",
+                f"Jami yuboriladigan chatlar: {settings.target_chat_ids}",
+            ])
         return web.Response(
-            text=(
-                f"Bot Token bor: {bool(settings.BOT_TOKEN and 'YOUR' not in settings.BOT_TOKEN)}\n"
-                f"Adminlar: {settings.admin_id_list}\n"
-                f"Guruhlar: {settings.group_id_list}\n"
-                f"Jami yuboriladigan chatlar: {settings.target_chat_ids}\n"
-                f"Manbalar tekshiruvi: {source_manager.last_check_duration:.2f}s ketdi\n"
-            ),
+            text="\n".join(base_lines) + "\n",
             content_type="text/plain",
             charset="utf-8"
         )

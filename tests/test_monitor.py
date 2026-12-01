@@ -73,6 +73,41 @@ class TestStrictMetroMonitoring(unittest.TestCase):
         )
         self.assertFalse(is_sport, "Sportdagi 200 metr masofa metro deb qabul qilinmasligi shart!")
 
+        # 6. Elektr podstansiyasi ("подстанция")
+        is_substation, _ = is_metro_related(
+            "На подстанции произошла авария",
+            "В части района временно отключили электричество из-за ремонта на подстанции."
+        )
+        self.assertFalse(is_substation, "Elektr podstansiyasi xabari metro deb o'tmasligi kerak!")
+
+        # 7. Avtomobil halqa yo'li YTH ("Kichik halqa yo'li")
+        is_ring_road, _ = is_metro_related(
+            "Toshkentda Kichik halqa yo'li bo'yida YTH sodir bo'ldi",
+            "Ikki avtomobil to'qnashuvi oqibatida yo'lda tirbandlik yuzaga keldi."
+        )
+        self.assertFalse(is_ring_road, "Avtomobil halqa yo'li xabari metro deb o'tmasligi kerak!")
+
+        # 8. Chet el metrosida O'zbekiston eslatilganda ham rad etilishi
+        is_foreign_uz, _ = is_metro_related(
+            "O'zbekistonlik sayyohlar Moskva metrosida adashib qoldi",
+            "В Москве туристы из Узбекистана рассказали о поездке в московском метро."
+        )
+        self.assertFalse(is_foreign_uz, "Chet el metrosi haqidagi xabar rad etilishi kerak!")
+
+        # 9. Metro yaqinidagi ofis/kvartira ijarasi (ruscha va o'zbekcha)
+        is_office_ad, _ = is_metro_related(
+            "Сдается офис рядом со станцией метро",
+            "Свежий ремонт, в шаговой доступности от метро, цена 800$"
+        )
+        self.assertFalse(is_office_ad, "Metro yonidagi ofis ijarasi rad etilishi kerak!")
+
+        # 10. Homiylik reklamasi
+        is_sponsored, _ = is_metro_related(
+            "Toshkent metrosida tezkor internet",
+            "#reklama\nYangi tariflarga ulaning!"
+        )
+        self.assertFalse(is_sponsored, "Reklama postlari rad etilishi kerak!")
+
 
     def test_cross_source_deduplication(self):
         test_cache_file = Path("data/test_fingerprints.json")
@@ -140,23 +175,28 @@ class TestStrictMetroMonitoring(unittest.TestCase):
         self.assertNotIn(test_kw, get_custom_keywords())
 
     def test_storage_and_deduplicator_cache_control(self):
-        from core.storage import storage
-        from core.deduplicator import deduplicator
+        from core.storage import StorageManager
+        import tempfile
 
-        storage.mark_seen("http://test.url/1")
-        self.assertGreater(storage.count, 0)
-        c = storage.clear()
-        self.assertGreaterEqual(c, 1)
-        self.assertEqual(storage.count, 0)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            local_storage = StorageManager(filepath=tmp_path / "seen_posts.json", max_size=100)
+            local_dedup = CrossSourceDeduplicator(filepath=tmp_path / "seen_fps.json", threshold=0.65)
 
-        # Deduplicator threshold & history
-        deduplicator.set_threshold(0.75)
-        self.assertEqual(deduplicator.threshold, 0.75)
-        deduplicator.register_event("Test Metro Sarlavhasi", "Detallar", "Test Manba", "http://test.url/2")
-        self.assertGreater(len(deduplicator.get_recent_events()), 0)
-        c2 = deduplicator.clear_history()
-        self.assertGreaterEqual(c2, 1)
-        self.assertEqual(len(deduplicator.get_recent_events()), 0)
+            local_storage.mark_seen("http://test.url/1")
+            self.assertEqual(local_storage.count, 1)
+            c = local_storage.clear()
+            self.assertEqual(c, 1)
+            self.assertEqual(local_storage.count, 0)
+
+            # Deduplicator threshold & history
+            local_dedup.set_threshold(0.75)
+            self.assertEqual(local_dedup.threshold, 0.75)
+            local_dedup.register_event("Test Metro Sarlavhasi", "Detallar", "Test Manba", "http://test.url/2")
+            self.assertEqual(len(local_dedup.get_recent_events()), 1)
+            c2 = local_dedup.clear_history()
+            self.assertEqual(c2, 1)
+            self.assertEqual(len(local_dedup.get_recent_events()), 0)
 
     def test_source_manager_admin_features(self):
         from parsers.manager import SourceManager
@@ -245,8 +285,9 @@ class TestStrictMetroMonitoring(unittest.TestCase):
         self.assertIn("Toshkent metrosida 5 vagonli poyezdlar sinovdan o'tkazildi", html_text)
         self.assertIn("Metropoliten mutaxassislari yangi vagonlarning harakat xavfsizligini tekshirdi.", html_text)
         self.assertIn("Gazeta.uz", html_text)
-        self.assertIn("TOSHKENT METROSI XABARI", html_text)
-        self.assertIn("Yangi poyezdlar va modernizatsiya", html_text)
+        self.assertIn("METRO YANGILIK / MONITORING XABARI", html_text)
+        self.assertIn("Sarlavha:", html_text)
+        self.assertIn("Tafsilot:", html_text)
 
         self.assertIn("Toshkent metrosida 5 vagonli poyezdlar sinovdan o'tkazildi", caption_text)
         self.assertIn("Gazeta.uz", caption_text)
@@ -342,7 +383,140 @@ class TestStrictMetroMonitoring(unittest.TestCase):
         alert_2 = format_metro_alert(item_2)
         self.assertTrue(alert_2.is_resolution)
         self.assertEqual(alert_2.badge, "🟢 HARAKAT QAYTA TIKLANDI")
-        self.assertIn("🟢 <b>HARAKAT QAYTA TIKLANDI</b>", alert_2.html_text)
+        self.assertIn("HARAKAT QAYTA TIKLANDI | MONITORING XABARI", alert_2.html_text)
+        self.assertLessEqual(len(alert_2.caption_text), 1024)
+
+    def test_ai_json_parsing_and_formatting_dedup(self):
+        from core.ai_analyzer import AIAnalyzer
+        from core.formatter import format_metro_alert, parse_published_datetime
+        from parsers.telegram_channels import _parse_telegram_html
+        from parsers.base import NewsItem
+        import json
+
+        # 1. RFC-2822 RSS va ISO sanalarni parse qilish
+        self.assertIsNotNone(parse_published_datetime("Mon, 01 Dec 2026 10:00:00 +0500"))
+        self.assertIsNotNone(parse_published_datetime("2026-12-01T10:00:00Z"))
+
+        # 2. Telegram parser sarlavha va matnni takrorlamasligi va so'zni uzmasligi
+        sample_html = (
+            '<div class="tgme_widget_message" data-post="ch/123">'
+            '<div class="tgme_widget_message_text">#tezkor<br>'
+            'Toshkent metrosida poyezdlar jadvali yangilandi.<br>'
+            'Bugundan boshlab Chilonzor yo‘lida oraliq vaqt qisqartirildi. 👉 @testkanal</div>'
+            '<a class="tgme_widget_message_date" href="https://t.me/ch/123"><time datetime="2026-12-01T10:00:00+00:00"></time></a>'
+            '</div>'
+        )
+        items = _parse_telegram_html(sample_html, "ch", "Test", 5)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].title, "Toshkent metrosida poyezdlar jadvali yangilandi.")
+        self.assertNotIn("#tezkor", items[0].title)
+
+        # 3. AI JSON javobini o'qish va formatlash
+        analyzer = AIAnalyzer()
+        item = NewsItem(
+            title="В метро Ташкента сократили интервалы",
+            content="На Чиланзарской линии поезда теперь ходят каждые 2 минуты. Подписывайтесь @ch",
+            source_name="Gazeta.uz",
+            url="https://gazeta.uz/1",
+        )
+        raw_ai_json = json.dumps({
+            "is_metro": True,
+            "confidence": 0.97,
+            "category": "NEWS",
+            "line": "🔴 Chilonzor yo'li",
+            "station": "",
+            "topic": "Harakat va oraliq intervallar",
+            "is_resolution": False,
+            "clean_title": "Toshkent metrosining Chilonzor yo'lida intervallar qisqartirildi",
+            "clean_summary": "Chilonzor yo'lida poyezdlar endi har 2 daqiqada qatnaydi.",
+            "reason": "Toshkent metrosi harakat jadvali haqida xabar."
+        }, ensure_ascii=False)
+
+        ai_res = analyzer._parse_json_response(raw_ai_json, item)
+        self.assertTrue(ai_res.is_metro)
+        self.assertEqual(ai_res.title, "Toshkent metrosining Chilonzor yo'lida intervallar qisqartirildi")
+        alert = format_metro_alert(item, ai_result=ai_res)
+        self.assertIn("Toshkent metrosining Chilonzor yo'lida intervallar qisqartirildi", alert.html_text)
+        self.assertIn("har 2 daqiqada qatnaydi", alert.html_text)
+        self.assertLessEqual(len(alert.caption_text), 1024)
+
+        # 4. AI non-metro rad etishi
+        reject_json = json.dumps({
+            "is_metro": False,
+            "confidence": 0.95,
+            "category": "INFO",
+            "reason": "Kvartira ijarasi reklamasi"
+        })
+        rej_res = analyzer._parse_json_response(reject_json, item)
+        self.assertFalse(rej_res.is_metro)
+
+    def test_ai_provider_fallback_async(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from core.ai_analyzer import AIAnalyzer, AIAnalysisResult
+        from parsers.base import NewsItem
+
+        analyzer = AIAnalyzer()
+        analyzer.enabled = True
+        analyzer.gemini_api_key = "fake-gemini"
+        analyzer.openrouter_api_key = "fake-openrouter"
+
+        item = NewsItem(
+            title="Chilonzor yo'lida nosozlik",
+            content="Novza bekatida poyezd to'xtadi",
+            source_name="Daryo",
+            url="https://daryo.uz/2"
+        )
+
+        with patch.object(analyzer, "_sync_config", return_value=None), \
+             patch.object(analyzer, "_call_gemini", new=AsyncMock(side_effect=RuntimeError("Gemini 429"))), \
+             patch.object(analyzer, "_call_openrouter", new=AsyncMock(return_value=AIAnalysisResult(
+                 is_metro=True, confidence=0.95, title="Toza sarlavha", summary="Toza xulosa"
+             ))):
+            res = asyncio.run(analyzer.analyze_news(item))
+            self.assertTrue(res.is_metro)
+            self.assertEqual(res.provider_used, "OpenRouter")
+            self.assertEqual(res.title, "Toza sarlavha")
+
+    def test_handlers_import_and_admin_check(self):
+        import bot.handlers  # re import xatosi yo'qligini tekshiradi
+        from bot.middlewares import is_admin_user
+        from config import settings
+
+        self.assertTrue(hasattr(bot.handlers, "re"))
+        if settings.admin_id_list:
+            self.assertTrue(is_admin_user(settings.admin_id_list[0]))
+        self.assertFalse(is_admin_user(999999999999))
+
+    def test_send_metro_alert_is_text_only_with_buttons(self):
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock
+        from bot.notifier import send_metro_alert
+        from parsers.base import NewsItem
+
+        mock_bot = MagicMock()
+        mock_bot.send_message = AsyncMock()
+        mock_bot.send_photo = AsyncMock()
+
+        item = NewsItem(
+            title="Toshkent metrosida poyezdlar jadvali yangilandi",
+            content="Bugundan boshlab Chilonzor yo'lida oraliq vaqt qisqartirildi.",
+            source_name="Telegram / @Toshkent_metropoliteni_rasmiy",
+            url="https://t.me/Toshkent_metropoliteni_rasmiy/100",
+            image_url="https://example.com/photo.jpg",
+            tags=["#metro"]
+        )
+        sent = asyncio.run(send_metro_alert(mock_bot, item, chat_ids=[12345]))
+        self.assertEqual(sent, 1)
+        mock_bot.send_photo.assert_not_called()
+        mock_bot.send_message.assert_awaited_once()
+        kwargs = mock_bot.send_message.call_args.kwargs
+        self.assertTrue(kwargs["disable_web_page_preview"])
+        self.assertIn("METRO YANGILIK / MONITORING XABARI", kwargs["text"])
+        btn_texts = [b.text for row in kwargs["reply_markup"].inline_keyboard for b in row]
+        self.assertIn("🔗 Asl manbani ochish", btn_texts)
+        self.assertIn("🔄 Qayta tekshirish", btn_texts)
+        self.assertIn("📊 Tizim holati", btn_texts)
 
 if __name__ == "__main__":
     unittest.main()
